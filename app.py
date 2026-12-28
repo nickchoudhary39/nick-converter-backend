@@ -18,9 +18,11 @@ Suraksha:
   - DMCA/blocklist: BLOCKED_URLS env (comma list) ya blocklist.txt me
     ek line me ek URL/ID — complaint aaye to woh link turant band.
 """
+import html as html_lib
 import json
 import os
 import re
+import urllib.request
 import shutil
 import tempfile
 import threading
@@ -86,6 +88,39 @@ def rate_ok(ip: str) -> bool:
 def clean_url(raw: str) -> str:
     m = re.search(r"https?://[^\s\"'<>]+", str(raw or ""))
     return m.group(0).rstrip("),.;") if m else ""
+
+
+def normalize_url(url: str) -> str:
+    """Threads post ka seedha link yt-dlp nahi leta; uska /embed page
+    public video deta hai (28 Dec 2026 ko asal test me download hua)."""
+    host = (urlparse(url).hostname or "").lower()
+    if host.endswith("threads.net") or host.endswith("threads.com"):
+        path = urlparse(url).path.rstrip("/")
+        if "/post/" in path and not path.endswith("/embed"):
+            return f"https://www.threads.com{path}/embed"
+    return url
+
+
+def og_fallback(url: str):
+    """Instagram photo post me video nahi hota; public page ke og:image
+    se photo milti hai (lagbhag 640px). Sirf public page, login nahi."""
+    host = (urlparse(url).hostname or "").lower()
+    if not (host.endswith("instagram.com") or host.endswith("threads.com")
+            or host.endswith("threads.net")):
+        return None
+    page_url = url[:-len("/embed")] if url.endswith("/embed") else url
+    req = urllib.request.Request(page_url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; facebookexternalhit/1.1)"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        page = r.read().decode("utf-8", "ignore")
+    def og(prop):
+        m = re.search(rf'property="og:{prop}" content="([^"]+)"', page)
+        return html_lib.unescape(m.group(1)) if m else ""
+    image = og("image")
+    if not image:
+        return None
+    return {"title": og("title") or "Photo", "image": image,
+            "description": og("description")}
 
 
 def base_opts(tmp: str) -> dict:
@@ -158,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
             return None, (400, "This platform is not supported. Paste a public Instagram, YouTube, Facebook, TikTok, X, Pinterest, Reddit, Snapchat or Threads link.")
         if blocked(url):
             return None, (451, "This link has been removed after a complaint.")
-        return url, None
+        return normalize_url(url), None
 
     # ---------- routes ----------
     def do_OPTIONS(self):
@@ -215,7 +250,20 @@ class Handler(BaseHTTPRequestHandler):
                 "too_long": bool(dur and dur > MAX_DURATION_SEC),
             })
         except Exception as e:
-            self.send_json(422, {"ok": False, "error": friendly_error(e)})
+            fb = None
+            try:
+                fb = og_fallback(url)
+            except Exception:
+                pass
+            if fb:
+                self.send_json(200, {
+                    "ok": True, "title": fb["title"], "uploader": "",
+                    "duration": None, "thumbnail": fb["image"],
+                    "platform": "instagram", "description": fb["description"][:2000],
+                    "too_long": False, "photo_only": True,
+                })
+            else:
+                self.send_json(422, {"ok": False, "error": friendly_error(e)})
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -267,6 +315,28 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
+            # Photo post fallback: video nahi hai to public og:image photo do
+            try:
+                fb = og_fallback(url) if mode == "video" else None
+            except Exception:
+                fb = None
+            if fb:
+                try:
+                    req = urllib.request.Request(fb["image"], headers={
+                        "User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        data = r.read()
+                    self.send_response(200)
+                    self.cors()
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Content-Disposition",
+                                     'attachment; filename="nick-converter-photo.jpg"')
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                except Exception:
+                    pass
             try:
                 self.send_json(422, {"ok": False, "error": friendly_error(e)})
             except Exception:
@@ -277,11 +347,16 @@ class Handler(BaseHTTPRequestHandler):
 
 def friendly_error(e: Exception) -> str:
     msg = str(e).lower()
-    if "private" in msg or "login" in msg or "sign in" in msg or "cookies" in msg:
-        return "This looks like private or login-only content. Only public links can be downloaded, and we never ask for your password."
+    if "no video in this post" in msg:
+        return "This post has no video — it looks like a photo post."
+    if "unsupported url" in msg:
+        return "This link type is not supported yet. Paste the direct public video/post link."
+    if ("private" in msg or "login" in msg or "sign in" in msg or "cookies" in msg
+            or "authentication is required" in msg or "403" in msg):
+        return "The platform is blocking this download or asking for login. Only public links can be downloaded, and we never ask for your password. Try again in a little while."
     if "not available" in msg or "removed" in msg or "404" in msg:
         return "This content is not available anymore, or the link is wrong. Check the link and try again."
-    if "age" in msg:
+    if "age-restricted" in msg or "age restricted" in msg or "confirm your age" in msg:
         return "This video is age-restricted, so it cannot be downloaded here."
     if "max-filesize" in msg or "larger than" in msg:
         return f"File is bigger than {MAX_FILE_MB} MB, so it cannot be downloaded here."
