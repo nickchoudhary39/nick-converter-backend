@@ -149,35 +149,115 @@ def pinterest_pin(url):
     if not orig and images:
         orig = max((v for v in images.values() if isinstance(v, dict)),
                    key=lambda v: v.get("width") or 0, default={}).get("url", "")
-    videos = {}
-    vl = ((pin.get("videos") or {}).get("video_list") or {})
-    for k, v in vl.items():
-        if isinstance(v, dict) and v.get("url") and v["url"].endswith(".mp4"):
-            videos[k] = v["url"]
-    # story pin (idea pin) ke blocks me bhi video hota hai
-    if not videos:
-        for page in ((pin.get("story_pin_data") or {}).get("pages") or []):
-            for block in (page.get("blocks") or []):
-                for k, v in (((block.get("video") or {}).get("video_list"))
-                             or {}).items():
-                    if isinstance(v, dict) and v.get("url", "").endswith(".mp4"):
-                        videos[k] = v["url"]
-    def vq(k):
-        mm = re.search(r"(\d+)P", k.upper())
-        return int(mm.group(1)) if mm else 0
-    best_video = max(videos.items(), key=lambda kv: vq(kv[0]),
-                     default=(None, ""))[1]
-    qualities = sorted({min(vq(k), 720) for k in videos if vq(k)} |
-                       ({720} if best_video else set()))
-    qualities = [360 if q <= 360 else 480 if q <= 480 else 720
-                 for q in qualities]
+    # Video har jagah se ikattha karo: aam pin ke videos.video_list me
+    # MP4 milta hai, lekin story/idea pin ke blocks me sirf HLS (.m3u8)
+    # hota hai — pehle code sirf .mp4 dhoondhta tha, isliye video pin
+    # par photo aa jati thi. Poore pin me video_list dhoondho.
+    entries, seen_urls = [], set()
+    def collect(node):
+        if isinstance(node, dict):
+            vl = node.get("video_list")
+            if isinstance(vl, dict):
+                for k, v in vl.items():
+                    if not isinstance(v, dict):
+                        continue
+                    u = str(v.get("url") or "")
+                    base = u.split("?")[0].lower()
+                    if not (base.endswith(".mp4") or base.endswith(".m3u8")):
+                        continue
+                    if u in seen_urls:
+                        continue
+                    seen_urls.add(u)
+                    entries.append({"key": k, "url": u,
+                                    "width": v.get("width"),
+                                    "height": v.get("height"),
+                                    "hls": base.endswith(".m3u8")})
+            for v in node.values():
+                collect(v)
+        elif isinstance(node, list):
+            for v in node:
+                collect(v)
+    # Sirf asal pin ke hisse — poore pin me related pins ke video
+    # bhi hote hain, unse photo pin video ban jata tha (asal test).
+    collect(pin.get("videos"))
+    collect(pin.get("story_pin_data"))
+    collect(pin.get("carousel_data"))
+    def eshort(e):
+        if e.get("width") and e.get("height"):
+            return min(e["width"], e["height"])
+        mm = re.search(r"(\d+)P", str(e.get("key") or "").upper())
+        return int(mm.group(1)) if mm else 720
+    def bucket(s):
+        return 360 if s <= 400 else 480 if s <= 540 else 720
+    for e in entries:
+        e["short"] = eshort(e)
+        e["bucket"] = bucket(e["short"])
+    # MP4 pehle (seedha file), phir sabse badi quality
+    entries.sort(key=lambda e: (not e["hls"], e["short"]), reverse=True)
+    best = entries[0] if entries else None
+    qualities = set()
+    for e in entries:
+        if e["hls"]:
+            # HLS master ke andar chhoti renditions bhi hoti hain
+            qualities.update(q for q in (360, 480, 720) if q <= e["bucket"])
+        else:
+            qualities.add(e["bucket"])
     title = (pin.get("title") or pin.get("grid_title") or "Pinterest Pin").strip()
     uploader = ((pin.get("closeup_attribution") or {}).get("full_name")
                 or (pin.get("pinner") or {}).get("full_name") or "")
     return {"id": pid, "title": title, "uploader": uploader,
             "description": pin.get("seo_description") or pin.get("description") or "",
-            "image": orig, "video_url": best_video, "videos": videos,
-            "video_qualities": sorted(set(qualities))}
+            "image": orig,
+            "video_url": best["url"] if best else "",
+            "video_is_hls": bool(best and best["hls"]),
+            "video_width": best.get("width") if best else None,
+            "video_height": best.get("height") if best else None,
+            "videos": entries,
+            "is_video": bool(entries or pin.get("is_video")
+                             or pin.get("is_playable")),
+            "video_qualities": sorted(qualities)}
+
+
+def pin_video_entry(pin, quality):
+    """Chuni quality ke hisaab se pin video entry: cap ke andar sabse
+    badi, na mile to sabse chhoti upar wali. MP4 HLS se pehle."""
+    entries = (pin or {}).get("videos") or []
+    if not entries:
+        return None
+    q = int(quality) if str(quality) in ("360", "480", "720") else 720
+    under = [e for e in entries if e["short"] <= q + 60]
+    pool = under or entries
+    if under:
+        return max(pool, key=lambda e: (not e["hls"], e["short"]))
+    return min(pool, key=lambda e: (e["hls"], e["short"]))
+
+
+def mp4_dimensions(url):
+    """MP4 ke pehle hisse (moov/tkhd) se asal width/height — Threads
+    embed format me size nahi aata, isliye website andaze se 720p
+    label laga deti thi jabki file 360x640 thi. Sirf 64KB range."""
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 Chrome/120 Safari/537.36",
+            "Range": "bytes=0-65535"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            data = r.read(65536)
+    except Exception:
+        return None, None
+    best = (0, 0)
+    for m in re.finditer(b"tkhd", data):
+        i = m.start()
+        if i < 4:
+            continue
+        size = int.from_bytes(data[i - 4:i], "big")
+        if size < 28 or i - 4 + size > len(data):
+            continue
+        w = int.from_bytes(data[i - 4 + size - 8:i - 4 + size - 4], "big") >> 16
+        h = int.from_bytes(data[i - 4 + size - 4:i - 4 + size], "big") >> 16
+        if w * h > best[0] * best[1]:
+            best = (w, h)
+    return best if best[0] else (None, None)
 
 
 # Direct file proxy: sirf in CDN hosts se file attachment ban kar jayegi.
@@ -397,6 +477,9 @@ def base_opts(tmp: str) -> dict:
         "no_warnings": True,
         "socket_timeout": 30,
         "retries": 2,
+        # HLS/DASH tukde ek saath — X/Pinterest video kai guna tez
+        "concurrent_fragment_downloads": 8,
+        "noprogress": True,
         "max_filesize": MAX_FILE_MB * 1024 * 1024,
         "outtmpl": os.path.join(tmp, "media.%(ext)s"),
         # login/cookie kabhi nahi — sirf public content
@@ -432,8 +515,22 @@ def qualities(info, url=""):
     if not vq and (info.get("width") or info.get("height")):
         short = min(info.get("width") or 9999, info.get("height") or 9999)
         vq.add(360 if short <= 400 else 480 if short <= 540 else 720)
+    vw = vh = None
+    if not vq:
+        # Threads embed format me size nahi aata — asal file ke
+        # header se naapo, warna label jhoota 720p ban jata tha.
+        for f in fmts:
+            u = str(f.get("url") or "")
+            if u.split("?")[0].lower().endswith(".mp4"):
+                vw, vh = mp4_dimensions(u)
+                if vw:
+                    short = min(vw, vh)
+                    vq.add(360 if short <= 400 else
+                           480 if short <= 540 else 720)
+                    break
     abr = max([f.get("abr") or 0 for f in fmts] + [info.get("abr") or 0])
     return {"video_qualities": sorted(vq),
+            "video_width": vw, "video_height": vh,
             "audio_qualities": [128, 192],
             "audio_source_kbps": round(abr) or None}
 
@@ -529,7 +626,7 @@ def ensure_h264(path, tmp):
     try:
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", path,
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "21",
              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
              "-movflags", "+faststart", fixed],
             check=True, timeout=600)
@@ -700,18 +797,30 @@ class Handler(BaseHTTPRequestHandler):
                         f"File is bigger than {MAX_FILE_MB} MB, so it "
                         "cannot be downloaded here."})
                     return
-                data = r.read(MAX_FILE_MB * 1024 * 1024 + 1)
-            if len(data) > MAX_FILE_MB * 1024 * 1024:
-                self.send_json(413, {"ok": False, "error":
-                    f"File is bigger than {MAX_FILE_MB} MB, so it cannot "
-                    "be downloaded here."})
-                return
-            if "text/html" in ctype:
-                self.send_json(422, {"ok": False, "error":
-                    "The platform did not give this file right now. "
-                    "Try again in a little while."})
-                return
-            self.send_bytes(data, ctype.split(";")[0], name)
+                if "text/html" in ctype:
+                    self.send_json(422, {"ok": False, "error":
+                        "The platform did not give this file right now. "
+                        "Try again in a little while."})
+                    return
+                # Stream karo: poori file pehle server par, phir browser
+                # par — is dohre intezaar se download dheema lagta tha.
+                self.send_response(200)
+                self.cors()
+                self.send_header("Content-Type", ctype.split(";")[0])
+                if length:
+                    self.send_header("Content-Length", str(length))
+                self.send_header("Content-Disposition",
+                                 f'attachment; filename="{name}"')
+                self.end_headers()
+                sent = 0
+                while True:
+                    chunk = r.read(1024 * 256)
+                    if not chunk:
+                        break
+                    sent += len(chunk)
+                    if sent > MAX_FILE_MB * 1024 * 1024:
+                        break
+                    self.wfile.write(chunk)
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception:
@@ -725,7 +834,10 @@ class Handler(BaseHTTPRequestHandler):
     def handle_info(self, url):
         if "pinterest." in url or "pin.it" in url:
             pin = pinterest_pin(url)
-            if pin and (pin["video_url"] or pin["image"]):
+            # Video pin hai lekin video_url nahi mila to photo mat
+            # dikhao — neeche yt-dlp raasta video dhoondhega.
+            if pin and (pin["video_url"]
+                        or (pin["image"] and not pin.get("is_video"))):
                 if pin["video_url"]:
                     self.send_json(200, {
                         "ok": True, "title": pin["title"],
@@ -733,12 +845,17 @@ class Handler(BaseHTTPRequestHandler):
                         "thumbnail": pin["image"], "platform": "pinterest",
                         "description": pin["description"][:2000],
                         "caption": pin["description"][:2000],
+                        # HLS (.m3u8) seedha browser me nahi chalta;
+                        # download button engine se asal MP4 layega.
                         "items": [{"type": "video",
-                                   "direct_url": pin["video_url"],
+                                   "direct_url": ("" if pin["video_is_hls"]
+                                                  else pin["video_url"]),
                                    "ext": "mp4",
                                    "filename": "nick-converter.mp4"}],
                         "is_carousel": False, "too_long": False,
                         "video_qualities": pin["video_qualities"] or [720],
+                        "video_width": pin.get("video_width"),
+                        "video_height": pin.get("video_height"),
                         "audio_qualities": [128, 192],
                         "audio_source_kbps": None})
                 else:
@@ -805,31 +922,57 @@ class Handler(BaseHTTPRequestHandler):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def handle_download(self, url, mode, quality):
-        # Pinterest: asal pin video/photo seedha attachment — HLS/og ke
-        # chakkar me file atki rehti thi aur show bhi nahi hoti thi.
+        # Pinterest: asal pin video/photo seedha attachment. Story/idea
+        # pin ka video sirf HLS (.m3u8) hota hai — use yt-dlp se MP4
+        # bana kar do (tukde ek saath, tez). MP4/photo stream karo,
+        # poori file buffer karne se download dheema lagta tha.
         if "pinterest." in url or "pin.it" in url:
             pin = pinterest_pin(url)
-            if pin and (pin["video_url"] or pin["image"]):
+            if pin and (pin["video_url"]
+                        or (pin["image"] and not pin.get("is_video"))):
                 tmp = tempfile.mkdtemp(prefix="nc-")
                 try:
-                    src = pin["video_url"] or pin["image"]
+                    title = re.sub(r"[^A-Za-z0-9\- ]+", "",
+                                   pin["title"])[:60].strip() or "nick-converter"
+                    entry = pin_video_entry(pin, quality)
+                    if entry and entry["hls"]:
+                        q = quality if quality in ("360", "480", "720") else "720"
+                        opts = {**base_opts(tmp), "merge_output_format": "mp4",
+                                "format": (f"bv*[width<={q}][vcodec^=avc1]+ba"
+                                           f"/bv*[height<={q}]+ba/b")}
+                        if mode == "audio":
+                            opts["format"] = "ba/b"
+                            opts["postprocessors"] = [{
+                                "key": "FFmpegExtractAudio",
+                                "preferredcodec": "mp3",
+                                "preferredquality": quality
+                                if quality in ("128", "192") else "192"}]
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            ydl.extract_info(entry["url"], download=True)
+                        files = [os.path.join(tmp, f) for f in os.listdir(tmp)
+                                 if os.path.isfile(os.path.join(tmp, f))]
+                        if not files:
+                            raise RuntimeError("pin hls download failed")
+                        path = max(files, key=os.path.getsize)
+                        if mode == "video":
+                            path = ensure_h264(path, tmp)
+                        ext = ".mp3" if mode == "audio" else ".mp4"
+                        with open(path, "rb") as f:
+                            self.send_bytes(
+                                f.read(),
+                                "audio/mpeg" if mode == "audio" else "video/mp4",
+                                title + ext)
+                        return
+                    src = entry["url"] if entry else pin["image"]
                     req = urllib.request.Request(src, headers={
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                       "AppleWebKit/537.36 Chrome/120 Safari/537.36"})
-                    with urllib.request.urlopen(req, timeout=90) as r:
-                        data = r.read(MAX_FILE_MB * 1024 * 1024 + 1)
-                    if len(data) > MAX_FILE_MB * 1024 * 1024:
-                        self.send_json(413, {"ok": False, "error":
-                            f"File is bigger than {MAX_FILE_MB} MB, so it "
-                            "cannot be downloaded here."})
-                        return
-                    title = re.sub(r"[^A-Za-z0-9\- ]+", "",
-                                   pin["title"])[:60].strip() or "nick-converter"
-                    if mode == "audio" and pin["video_url"]:
+                    if mode == "audio" and entry:
                         raw = os.path.join(tmp, "pin.mp4")
                         out = os.path.join(tmp, "pin.mp3")
-                        with open(raw, "wb") as f:
-                            f.write(data)
+                        with urllib.request.urlopen(req, timeout=90) as r, \
+                                open(raw, "wb") as f:
+                            shutil.copyfileobj(r, f, length=1024 * 256)
                         subprocess.run(
                             ["ffmpeg", "-y", "-v", "error", "-i", raw,
                              "-vn", "-codec:a", "libmp3lame", "-b:a",
@@ -837,13 +980,33 @@ class Handler(BaseHTTPRequestHandler):
                               else "192") + "k", out],
                             check=True, timeout=300)
                         with open(out, "rb") as f:
-                            data = f.read()
-                        self.send_bytes(data, "audio/mpeg", title + ".mp3")
-                    elif pin["video_url"]:
-                        self.send_bytes(data, "video/mp4", title + ".mp4")
-                    else:
-                        self.send_bytes(data, "image/jpeg",
-                                        "nick-converter-photo.jpg")
+                            self.send_bytes(f.read(), "audio/mpeg",
+                                            title + ".mp3")
+                        return
+                    with urllib.request.urlopen(req, timeout=90) as r:
+                        length = int(r.headers.get("Content-Length") or 0)
+                        if length > MAX_FILE_MB * 1024 * 1024:
+                            self.send_json(413, {"ok": False, "error":
+                                f"File is bigger than {MAX_FILE_MB} MB, so "
+                                "it cannot be downloaded here."})
+                            return
+                        self.send_response(200)
+                        self.cors()
+                        self.send_header("Content-Type",
+                                         "video/mp4" if entry else "image/jpeg")
+                        if length:
+                            self.send_header("Content-Length", str(length))
+                        if entry and entry.get("width"):
+                            self.send_header("X-NC-Width", str(entry["width"]))
+                            self.send_header("X-NC-Height",
+                                             str(entry["height"]))
+                        self.send_header(
+                            "Content-Disposition",
+                            'attachment; filename="'
+                            + (title + ".mp4" if entry
+                               else "nick-converter-photo.jpg") + '"')
+                        self.end_headers()
+                        shutil.copyfileobj(r, self.wfile, length=1024 * 256)
                     return
                 except (BrokenPipeError, ConnectionResetError):
                     return
@@ -874,14 +1037,19 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 picked = pick_video_format(info, quality, url) if mode == "video" else None
                 if picked:
-                    # Chune hue format se dobara extract+download: process_info
-                    # purana format hi utha leta tha (X 720 par 360 aa raha tha).
+                    # Ek hi extract me chuna format download karo:
+                    # requested_formats set karne se process_info wahi
+                    # format leta hai (dobara extract = dheema download,
+                    # X 720 test me asal 1280x720 file aayi).
                     by_id = {str(f.get("format_id")): f
                              for f in info.get("formats") or []}
                     first = by_id.get(picked.split("+")[0]) or {}
-                    opts2 = dict(opts, format=picked, skip_download=False)
-                    with yt_dlp.YoutubeDL(opts2) as ydl2:
-                        info = ydl2.extract_info(url, download=True)
+                    info["requested_formats"] = [by_id[i] for i in
+                                                 picked.split("+")
+                                                 if i in by_id]
+                    info["format_id"] = picked
+                    ydl.params["skip_download"] = False
+                    ydl.process_info(info)
                     if first.get("width"): info["width"] = first["width"]
                     if first.get("height"): info["height"] = first["height"]
                 else:
