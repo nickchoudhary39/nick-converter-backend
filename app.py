@@ -33,7 +33,7 @@ from urllib.parse import urlparse
 
 import yt_dlp
 
-PORT = int(os.environ.get("PORT", "7860"))
+PORT = int(os.environ.get("PORT") or os.environ.get("SERVER_PORT") or "7860")
 MAX_FILE_MB = int(os.environ.get("MAX_FILE_MB", "200"))
 MAX_DURATION_SEC = int(os.environ.get("MAX_DURATION_SEC", "3600"))  # 60 min
 RATE_PER_MIN = int(os.environ.get("RATE_PER_MIN", "10"))
@@ -101,25 +101,37 @@ def normalize_url(url: str) -> str:
     return url
 
 
-def og_fallback(url: str):
-    """Instagram photo post me video nahi hota; public page ke og:image
-    se photo milti hai (lagbhag 640px). Sirf public page, login nahi."""
+def og_fallback(url):
+    """Photo post me video nahi hota; public page se photo milti hai.
+    Pinterest par og:image khaali aata hai, wahan pinimg originals me
+    sabse zyada baar aayi photo hi asal pin photo hoti hai.
+    Threads/Instagram ka logo (rsrc.php) photo nahi hai — use rok do."""
     host = (urlparse(url).hostname or "").lower()
     if not (host.endswith("instagram.com") or host.endswith("threads.com")
-            or host.endswith("threads.net")):
+            or host.endswith("threads.net") or "pinterest." in host
+            or host.endswith("pin.it")):
         return None
     page_url = url[:-len("/embed")] if url.endswith("/embed") else url
     req = urllib.request.Request(page_url, headers={
-        "User-Agent": "Mozilla/5.0 (compatible; facebookexternalhit/1.1)"})
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 Chrome/120 Safari/537.36"})
     with urllib.request.urlopen(req, timeout=30) as r:
         page = r.read().decode("utf-8", "ignore")
     def og(prop):
-        m = re.search(rf'property="og:{prop}" content="([^"]+)"', page)
+        m = (re.search(rf'property="og:{prop}" content="([^"]+)"', page)
+             or re.search(rf'content="([^"]+)" property="og:{prop}"', page))
         return html_lib.unescape(m.group(1)) if m else ""
     image = og("image")
-    if not image:
+    if "pinterest." in host or host.endswith("pin.it"):
+        cands = re.findall(r"https://i\.pinimg\.com/originals/[^\s\"\'<>]+\.(?:jpg|png)", page)
+        if cands:
+            image = max(set(cands), key=cands.count)
+    if not image or "rsrc.php" in image or "static.cdninstagram.com" in image:
         return None
-    return {"title": og("title") or "Photo", "image": image,
+    title = og("title")
+    if "log in" in title.lower():
+        title = "Photo"
+    return {"title": title or "Photo", "image": image,
             "description": og("description")}
 
 
@@ -133,18 +145,26 @@ def base_opts(tmp: str) -> dict:
         "max_filesize": MAX_FILE_MB * 1024 * 1024,
         "outtmpl": os.path.join(tmp, "media.%(ext)s"),
         # login/cookie kabhi nahi — sirf public content
+        "extractor_args": {"youtube": {"player_client": ["android_vr", "ios", "tv", "web"]}},
         "cookiefile": None,
         "username": None,
         "password": None,
     }
 
 
-def format_for(mode: str, quality: str) -> str:
+def format_for(mode: str, quality: str, url: str = "") -> str:
     if mode == "audio":
         return "ba/b"
-    if quality in ("720", "480", "360"):
-        return f"bv*[height<={quality}]+ba/b[height<={quality}]/b"
-    return "bv*+ba/b"
+    q = quality if quality in ("720", "480", "360") else "720"
+    # H.264 + AAC pehle: VP9/WebM ko MP4 me daalne se phone/player me
+    # glitch aata tha aur kabhi awaaz gayab ho jati thi (Facebook/IG test).
+    if "facebook.com" in url or "fb.watch" in url:
+        # Facebook ka asal H.264+AAC file "sd"/"hd" naam se aata hai;
+        # baaki DASH tukde VP9 hain jo MP4 me glitch karte hain.
+        return "sd/hd/b[acodec!=none]/bv*+ba/b"
+    return (f"bv*[height<={q}][vcodec^=avc1]+ba[acodec^=mp4a]"
+            f"/b[height<={q}][acodec!=none][vcodec^=avc1]"
+            f"/bv*[height<={q}]+ba/b[height<={q}]/b")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -190,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
             return None, (400, "Paste a valid public link first.")
         host = urlparse(url).hostname or ""
         if not host_allowed(host):
-            return None, (400, "This platform is not supported. Paste a public Instagram, YouTube, Facebook, TikTok, X, Pinterest, Reddit, Snapchat or Threads link.")
+            return None, (400, "This platform is not supported. Paste a public Instagram, YouTube, Facebook, TikTok, X, Pinterest or Threads link.")
         if blocked(url):
             return None, (451, "This link has been removed after a complaint.")
         return normalize_url(url), None
@@ -207,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True, "engine": "nick-converter-downloader",
                 "yt_dlp": yt_dlp.version.__version__,
                 "platforms": ["instagram", "youtube", "facebook", "tiktok", "x",
-                              "pinterest", "reddit", "snapchat", "threads"],
+                              "pinterest", "threads"],
                 "public_only": True,
             })
         else:
@@ -247,6 +267,7 @@ class Handler(BaseHTTPRequestHandler):
                 "thumbnail": info.get("thumbnail") or "",
                 "platform": (info.get("extractor_key") or "").lower(),
                 "description": (info.get("description") or "")[:2000],
+                "caption": (info.get("description") or "")[:2000],
                 "too_long": bool(dur and dur > MAX_DURATION_SEC),
             })
         except Exception as e:
@@ -259,7 +280,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {
                     "ok": True, "title": fb["title"], "uploader": "",
                     "duration": None, "thumbnail": fb["image"],
-                    "platform": "instagram", "description": fb["description"][:2000],
+                    "platform": ("pinterest" if "pinterest" in url or "pin.it" in url else "threads" if "threads" in url else "instagram"), "description": fb["description"][:2000],
                     "too_long": False, "photo_only": True,
                 })
             else:
@@ -271,7 +292,7 @@ class Handler(BaseHTTPRequestHandler):
         tmp = tempfile.mkdtemp(prefix="nc-")
         try:
             opts = base_opts(tmp)
-            opts["format"] = format_for(mode, quality)
+            opts["format"] = format_for(mode, quality, url)
             if mode == "audio":
                 opts["postprocessors"] = [{
                     "key": "FFmpegExtractAudio",
