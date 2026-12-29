@@ -46,7 +46,7 @@ ALLOWED_ORIGINS = os.environ.get(
 ALLOWED_HOSTS = (
     "instagram.com", "youtube.com", "youtu.be", "facebook.com", "fb.watch",
     "tiktok.com", "twitter.com", "x.com", "pinterest.com", "pin.it",
-    "reddit.com", "redd.it", "snapchat.com", "threads.net", "threads.com",
+    "threads.net", "threads.com",
 )
 # pinterest ke country domains (pinterest.in, pinterest.co.uk ...)
 PINTEREST_RE = re.compile(r"(^|\.)pinterest\.[a-z]{2,}(\.[a-z]{2})?$")
@@ -122,6 +122,20 @@ def og_fallback(url):
              or re.search(rf'content="([^"]+)" property="og:{prop}"', page))
         return html_lib.unescape(m.group(1)) if m else ""
     image = og("image")
+    if host.endswith("threads.com") or host.endswith("threads.net"):
+        # og:image Threads ka share-card hai (text+counts), asal photo
+        # embed page ke t51...-15 candidate me milti hai.
+        try:
+            ereq = urllib.request.Request(page_url.rstrip("/") + "/embed", headers={
+                "User-Agent": "Mozilla/5.0 (compatible; facebookexternalhit/1.1)"})
+            with urllib.request.urlopen(ereq, timeout=20) as r:
+                epage = r.read().decode("utf-8", "ignore").replace("&amp;", "&")
+            tcands = [c for c in re.findall(r'https://[^\s"\'<>]+\.jpg[^\s"\'<>]*', epage)
+                      if "-15/" in c and "t51.2885-19" not in c and "82787-19" not in c]
+            if tcands:
+                image = tcands[0]
+        except Exception:
+            pass
     if "pinterest." in host or host.endswith("pin.it"):
         cands = re.findall(r"https://i\.pinimg\.com/originals/[^\s\"\'<>]+\.(?:jpg|png)", page)
         if cands:
@@ -133,6 +147,77 @@ def og_fallback(url):
         title = "Photo"
     return {"title": title or "Photo", "image": image,
             "description": og("description")}
+
+
+IG_CODE_RE = re.compile(r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)")
+
+
+def _ig_rank(u):
+    """Crop/zoom wali photo ko peeche rakho. og:image stp=c216.0.648.648a
+    _s640x640 = beech se kata 640x640 square (user ko yahi zoom lagta
+    tha). Bina crop wali dst-jpg_e35 asal photo (1080x1350) pehle."""
+    crop = 1 if re.search(r"stp=c[\d.]+a?_", u) else 0
+    m = re.search(r"[_sp](\d+)x(\d+)", u)
+    w = int(m.group(1)) if m else 2000
+    return (crop, -w)
+
+
+def instagram_items(url):
+    """Photo/carousel ke asal (bina crop) items embed page se, bina login.
+    Carousel: edge_sidecar display_url/video_url; single photo: sabse
+    badi bina-crop photo. Na mile to khaali list."""
+    m = IG_CODE_RE.search(url or "")
+    if not m:
+        return []
+    try:
+        req = urllib.request.Request(
+            f"https://www.instagram.com/p/{m.group(1)}/embed/",
+            headers={"User-Agent": "Mozilla/5.0 (compatible; facebookexternalhit/1.1)"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            page = r.read().decode("utf-8", "ignore")
+    except Exception:
+        return []
+    q = page.replace('\\"', '"').replace("\\/", "/").replace("&amp;", "&")
+    q = re.sub(r"\\u0025", "%", q)
+    items, seen = [], set()
+
+    def add(kind, u):
+        u = u.replace("\\", "").replace("&amp;", "&")
+        key = u.split("?")[0].rsplit("/", 1)[-1]
+        if key in seen or "t51.2885-19" in u:  # DP wali photo chhodo
+            return
+        seen.add(key)
+        wm = re.search(r"[_sp](\d+)x\d+", u)
+        items.append({"type": kind, "direct_url": u,
+                      "width_hint": int(wm.group(1)) if wm else None,
+                      "ext": "mp4" if kind == "video" else "jpg",
+                      "filename": f"nick-converter-{len(items) + 1}."
+                                  f"{'mp4' if kind == 'video' else 'jpg'}"})
+
+    sidecar = q[q.find("edge_sidecar_to_children"):] \
+        if "edge_sidecar_to_children" in q else ""
+    if sidecar:
+        for node in re.split(r'"node":\{', sidecar)[1:]:
+            vm = re.search(r'"video_url":"([^"]+)"', node)
+            dm = re.search(r'"display_url":"([^"]+)"', node)
+            if vm:
+                add("video", vm.group(1))
+            elif dm:
+                add("photo", dm.group(1))
+    if not items:
+        cands = re.findall(r'https://[^\s"\'<>]+\.jpg[^\s"\'<>]*', q)
+        cands = [c for c in cands if "t51.2885-19" not in c
+                 and "cdninstagram" in c]
+        if cands:
+            add("photo", min(cands, key=_ig_rank))
+    return items
+
+
+def caption_and_tags(description):
+    desc = description or ""
+    m = re.search(r':\s*"(.*)"\s*\.?\s*$', desc, re.S)
+    caption = m.group(1).strip() if m else desc.strip()
+    return caption, re.findall(r"#[\w]+", caption)
 
 
 def base_opts(tmp: str) -> dict:
@@ -160,11 +245,17 @@ def format_for(mode: str, quality: str, url: str = "") -> str:
     # glitch aata tha aur kabhi awaaz gayab ho jati thi (Facebook/IG test).
     if "facebook.com" in url or "fb.watch" in url:
         # Facebook ka asal H.264+AAC file "sd"/"hd" naam se aata hai;
-        # baaki DASH tukde VP9 hain jo MP4 me glitch karte hain.
-        return "sd/hd/b[acodec!=none]/bv*+ba/b"
-    return (f"bv*[height<={q}][vcodec^=avc1]+ba[acodec^=mp4a]"
+        # bina cap wala bv*+ba 1080 VP9 utha leta tha (glitch + 22 MB).
+        return ("sd/hd/b[height<=720][acodec!=none][vcodec^=avc1]"
+                "/bv*[height<=720][vcodec^=avc1]+ba[acodec^=mp4a]"
+                "/b[acodec!=none]")
+    # Cap chhoti side par: portrait 720x1280 ki height 1280 hai,
+    # height<=720 use reject karke 360x640 de deta tha.
+    return (f"bv*[width<={q}][height<={int(q)*16//9}][vcodec^=avc1]+ba[acodec^=mp4a]"
+            f"/bv*[height<={q}][width<={int(q)*16//9}][vcodec^=avc1]+ba[acodec^=mp4a]"
+            f"/b[width<={q}][acodec!=none][vcodec^=avc1]"
             f"/b[height<={q}][acodec!=none][vcodec^=avc1]"
-            f"/bv*[height<={q}]+ba/b[height<={q}]/b")
+            f"/bv*[width<={q}]+ba/bv*[height<={q}]+ba/b")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -242,7 +333,17 @@ class Handler(BaseHTTPRequestHandler):
         if err:
             self.send_json(err[0], {"ok": False, "error": err[1]})
             return
-        if self.path.rstrip("/") == "/api/info":
+        if self.path.rstrip("/") in ("/api/instagram/post", "/api/post"):
+            items = instagram_items(url)
+            if not items:
+                self.send_json(422, {"ok": False, "error":
+                    "No photo/video found in this post. It may be private, "
+                    "removed, or a reel — for a reel use the video download."})
+            else:
+                self.send_json(200, {"ok": True, "items": items,
+                                     "is_carousel": len(items) > 1,
+                                     "count": len(items)})
+        elif self.path.rstrip("/") == "/api/info":
             self.handle_info(url)
         elif self.path.rstrip("/") == "/api/download":
             mode = "audio" if str(data.get("mode", "video")).lower() == "audio" else "video"
@@ -259,6 +360,7 @@ class Handler(BaseHTTPRequestHandler):
             if info.get("entries"):
                 info = next((e for e in info["entries"] if e), info)
             dur = info.get("duration")
+            items = instagram_items(url) if "instagram.com" in url else []
             self.send_json(200, {
                 "ok": True,
                 "title": info.get("title") or "Untitled",
@@ -268,6 +370,8 @@ class Handler(BaseHTTPRequestHandler):
                 "platform": (info.get("extractor_key") or "").lower(),
                 "description": (info.get("description") or "")[:2000],
                 "caption": (info.get("description") or "")[:2000],
+                "items": items,
+                "is_carousel": len(items) > 1,
                 "too_long": bool(dur and dur > MAX_DURATION_SEC),
             })
         except Exception as e:
@@ -276,11 +380,20 @@ class Handler(BaseHTTPRequestHandler):
                 fb = og_fallback(url)
             except Exception:
                 pass
-            if fb:
+            items = instagram_items(url) if "instagram.com" in url else []
+            if fb or items:
+                caption, tags = caption_and_tags(fb["description"] if fb else "")
+                # og:image crop/zoom wali 640x640 hoti hai; asal photo
+                # items[0] (1080x1350) ko thumbnail banao. og page block
+                # ho tab bhi embed items se photo milti hai.
+                thumb = items[0]["direct_url"] if items else fb["image"]
                 self.send_json(200, {
-                    "ok": True, "title": fb["title"], "uploader": "",
-                    "duration": None, "thumbnail": fb["image"],
-                    "platform": ("pinterest" if "pinterest" in url or "pin.it" in url else "threads" if "threads" in url else "instagram"), "description": fb["description"][:2000],
+                    "ok": True, "title": fb["title"] if fb else "Instagram Photo",
+                    "uploader": "",
+                    "duration": None, "thumbnail": thumb,
+                    "platform": ("pinterest" if "pinterest" in url or "pin.it" in url else "threads" if "threads" in url else "instagram"), "description": (fb["description"] if fb else "")[:2000],
+                    "caption": caption, "hashtags": tags,
+                    "items": items, "is_carousel": len(items) > 1,
                     "too_long": False, "photo_only": True,
                 })
             else:
@@ -341,9 +454,12 @@ class Handler(BaseHTTPRequestHandler):
                 fb = og_fallback(url) if mode == "video" else None
             except Exception:
                 fb = None
-            if fb:
+            items = instagram_items(url) if ("instagram.com" in url and mode == "video") else []
+            if fb or items:
                 try:
-                    req = urllib.request.Request(fb["image"], headers={
+                    # Asal bina-crop photo pehle; og:image 640x640 crop hai.
+                    img_url = items[0]["direct_url"] if items else fb["image"]
+                    req = urllib.request.Request(img_url, headers={
                         "User-Agent": "Mozilla/5.0"})
                     with urllib.request.urlopen(req, timeout=30) as r:
                         data = r.read()
