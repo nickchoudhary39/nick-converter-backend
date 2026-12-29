@@ -25,6 +25,7 @@ import os
 import re
 import urllib.request
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -291,7 +292,9 @@ def format_for(mode: str, quality: str, url: str = "") -> str:
             f"/bv*[height<={q}][width<={int(q)*16//9}][vcodec^=avc1]+ba[acodec^=mp4a]"
             f"/b[width<={q}][acodec!=none][vcodec^=avc1]"
             f"/b[height<={q}][acodec!=none][vcodec^=avc1]"
-            f"/bv*[width<={q}]+ba/bv*[height<={q}]+ba/b")
+            # VP9/AV1 aakhri raasta hai — ensure_h264 use H.264 bana dega
+            f"/bv*[width<={q}][vcodec!^=vp][vcodec!^=av01]+ba"
+            f"/bv*[width<={q}]+ba/b")
 
 
 
@@ -306,6 +309,15 @@ def pick_video_format(info, quality, url=""):
         pick = named.get("hd") if q == 720 else named.get("sd")
         if pick:
             return str(pick["format_id"])
+    # Instagram progressive format (1/2/3) me codec/dimension khaali aata
+    # hai lekin file H.264+AAC hoti hai; DASH sirf VP9 hai (glitch).
+    # Progressive mile to wahi lo, VP9 kabhi seedha mat bhejo.
+    prog = [f for f in fmts if f.get("vcodec") is None
+            and f.get("acodec") is None
+            and "dash" not in str(f.get("format_id") or "").lower()
+            and f.get("ext") == "mp4"]
+    if prog and "instagram.com" in url:
+        return str(prog[-1]["format_id"])
     cands = [f for f in fmts if f.get("width") and f.get("height")
              and f.get("vcodec") not in (None, "none")]
     if not cands:
@@ -331,6 +343,33 @@ def pick_video_format(info, quality, url=""):
                                        f.get("abr") or 0))
         return f"{vid['format_id']}+{aud['format_id']}"
     return str(vid["format_id"])
+
+
+def ensure_h264(path, tmp):
+    """VP9/AV1/HEVC MP4 phone/player me glitch karta hai. Codec jaancho,
+    H.264 na ho to ffmpeg se H.264+AAC me badal kar do."""
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=30).stdout.strip()
+    except Exception:
+        return path
+    if not out or out == "h264":
+        return path
+    fixed = os.path.join(tmp, "fixed-h264.mp4")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", path,
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+             "-movflags", "+faststart", fixed],
+            check=True, timeout=600)
+        if os.path.getsize(fixed) > 0:
+            return fixed
+    except Exception:
+        pass
+    return path
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -522,6 +561,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(422, {"ok": False, "error": "No downloadable file was found in this public link."})
                 return
             path = max(files, key=os.path.getsize)
+            if mode == "video" and path.lower().endswith((".mp4", ".webm", ".mkv")):
+                path = ensure_h264(path, tmp)
             size = os.path.getsize(path)
             if size > MAX_FILE_MB * 1024 * 1024:
                 self.send_json(413, {"ok": False, "error": f"File is bigger than {MAX_FILE_MB} MB, so it cannot be downloaded here."})
