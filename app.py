@@ -31,7 +31,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
 
 import yt_dlp
 
@@ -103,6 +103,164 @@ def normalize_url(url: str) -> str:
     return url
 
 
+
+PIN_ID_RE = re.compile(r"pinterest\.[a-z.]+/pin/(?:[\w-]+--)?(\d+)")
+GENERIC_PIN_IMG = "d53b014d86a6b6761bf649a0ed813c2b"
+
+
+def pinterest_pin(url):
+    """Pinterest pin ki asal jaankari PinResource API se (bina login).
+    Page JS-shell hai, og:image khaali/generic aata hai — isliye photo
+    show nahi hoti thi. Yahan asal orig photo + video mp4 milta hai."""
+    host = (urlparse(url).hostname or "").lower()
+    if host.endswith("pin.it"):
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36 Chrome/120 Safari/537.36"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                url = r.geturl()
+        except Exception:
+            return None
+    m = PIN_ID_RE.search(url)
+    if not m:
+        return None
+    pid = m.group(1)
+    data = json.dumps({"options": {"id": pid,
+                                   "field_set_key": "unauth_react_main_pin"}})
+    api = ("https://www.pinterest.com/resource/PinResource/get/?"
+           + urlencode({"data": data}))
+    req = urllib.request.Request(api, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/159.0.0.0 Safari/537.36",
+        "X-Pinterest-PWS-Handler": "www/[username].js",
+        "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            d = json.loads(r.read().decode("utf-8", "ignore"))
+        pin = d["resource_response"]["data"]
+    except Exception:
+        return None
+    if not isinstance(pin, dict) or not pin.get("id"):
+        return None
+    images = pin.get("images") or {}
+    orig = (images.get("orig") or {}).get("url") or ""
+    if not orig and images:
+        orig = max((v for v in images.values() if isinstance(v, dict)),
+                   key=lambda v: v.get("width") or 0, default={}).get("url", "")
+    videos = {}
+    vl = ((pin.get("videos") or {}).get("video_list") or {})
+    for k, v in vl.items():
+        if isinstance(v, dict) and v.get("url") and v["url"].endswith(".mp4"):
+            videos[k] = v["url"]
+    # story pin (idea pin) ke blocks me bhi video hota hai
+    if not videos:
+        for page in ((pin.get("story_pin_data") or {}).get("pages") or []):
+            for block in (page.get("blocks") or []):
+                for k, v in (((block.get("video") or {}).get("video_list"))
+                             or {}).items():
+                    if isinstance(v, dict) and v.get("url", "").endswith(".mp4"):
+                        videos[k] = v["url"]
+    def vq(k):
+        mm = re.search(r"(\d+)P", k.upper())
+        return int(mm.group(1)) if mm else 0
+    best_video = max(videos.items(), key=lambda kv: vq(kv[0]),
+                     default=(None, ""))[1]
+    qualities = sorted({min(vq(k), 720) for k in videos if vq(k)} |
+                       ({720} if best_video else set()))
+    qualities = [360 if q <= 360 else 480 if q <= 480 else 720
+                 for q in qualities]
+    title = (pin.get("title") or pin.get("grid_title") or "Pinterest Pin").strip()
+    uploader = ((pin.get("closeup_attribution") or {}).get("full_name")
+                or (pin.get("pinner") or {}).get("full_name") or "")
+    return {"id": pid, "title": title, "uploader": uploader,
+            "description": pin.get("seo_description") or pin.get("description") or "",
+            "image": orig, "video_url": best_video, "videos": videos,
+            "video_qualities": sorted(set(qualities))}
+
+
+# Direct file proxy: sirf in CDN hosts se file attachment ban kar jayegi.
+# Browser ko CDN link par bhejne se X par "Access Denied", YouTube par
+# error aur photo naye page me khulti thi — file server se seedha do.
+CDN_SUFFIXES = ("cdninstagram.com", "fbcdn.net", "pinimg.com", "twimg.com",
+                "googlevideo.com", "ytimg.com", "tiktokcdn.com",
+                "tiktokcdn-us.com", "tiktokcdn-eu.com", "akamaized.net",
+                "threads.net", "cdn.threads.net")
+
+
+def cdn_allowed(url):
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in CDN_SUFFIXES)
+
+
+def instagram_profile(username):
+    """DP, naam, followers, posts count + taaza 6-12 post (thumbnail,
+    shortcode, photo/reel) embed page se, bina login."""
+    req = urllib.request.Request(
+        f"https://www.instagram.com/{username}/embed/",
+        headers={"User-Agent": "Mozilla/5.0 (compatible; facebookexternalhit/1.1)"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        page = r.read().decode("utf-8", "ignore")
+    q = page.replace('\\"', '"').replace("\\/", "/").replace("&amp;", "&")
+    q = re.sub(r"\\u0025", "%", q).replace("\\", "")
+    def grab(pat):
+        m = re.search(pat, q)
+        return m.group(1) if m else ""
+    dp = grab(r'"profile_pic_url":"([^"]+)"')
+    name = grab(r'"full_name":"([^"]*)"')
+    fc = grab(r'"followers_count":(\d+)')
+    pc = grab(r'"posts_count":(\d+)')
+    if not dp and not name:
+        raise RuntimeError("profile not found or private")
+    # badi DP stories page ke og:image se (240x240)
+    try:
+        sreq = urllib.request.Request(
+            f"https://www.instagram.com/stories/{username}/",
+            headers={"User-Agent": "Mozilla/5.0 (compatible; facebookexternalhit/1.1)"})
+        with urllib.request.urlopen(sreq, timeout=15) as r:
+            spage = r.read().decode("utf-8", "ignore")
+        m = re.search(r'property="og:image" content="([^"]+)"', spage)
+        if m and "s240x240" in html_lib.unescape(m.group(1)):
+            dp = html_lib.unescape(m.group(1))
+    except Exception:
+        pass
+    posts, seen = [], set()
+    for node in re.split(r'"shortcode_media":\{', q)[1:]:
+        code = re.search(r'"shortcode":"([^"]+)"', node)
+        disp = re.search(r'"display_url":"([^"]+)"', node)
+        if not code or not disp or code.group(1) in seen:
+            continue
+        seen.add(code.group(1))
+        is_video = '"is_video":true' in node[:400]
+        typename = re.search(r'"__typename":"([^"]+)"', node)
+        kind = ("reel" if is_video else
+                "carousel" if typename and "Sidecar" in typename.group(1)
+                else "photo")
+        posts.append({
+            "shortcode": code.group(1), "type": kind,
+            "thumbnail": disp.group(1),
+            "post_url": f"https://www.instagram.com/"
+                        f"{'reel' if is_video else 'p'}/{code.group(1)}/"})
+        if len(posts) >= 12:
+            break
+    stats = ""
+    if fc:
+        stats = f"{int(fc):,} Followers"
+    if pc:
+        stats += (", " if stats else "") + f"{int(pc):,} Posts"
+    return {"ok": True, "username": username, "name": name,
+            "dp_url": dp,
+            "dp_size": "240x240" if "s240x240" in dp else "150x150",
+            "stats": stats,
+            "followers": int(fc) if fc else None,
+            "posts_count": int(pc) if pc else None,
+            "profile_url": f"https://www.instagram.com/{username}/",
+            "posts": posts,
+            "posts_note": "Latest public posts are shown. Paste any "
+                          "post/reel link to download it in full."}
+
+
 def og_fallback(url):
     """Photo post me video nahi hota; public page se photo milti hai.
     Pinterest par og:image khaali aata hai, wahan pinimg originals me
@@ -124,6 +282,7 @@ def og_fallback(url):
              or re.search(rf'content="([^"]+)" property="og:{prop}"', page))
         return html_lib.unescape(m.group(1)) if m else ""
     image = og("image")
+    title = og("title")
     if host.endswith("threads.com") or host.endswith("threads.net"):
         # og:image Threads ka share-card hai (text+counts), asal photo
         # embed page ke t51...-15 candidate me milti hai.
@@ -139,12 +298,21 @@ def og_fallback(url):
         except Exception:
             pass
     if "pinterest." in host or host.endswith("pin.it"):
-        cands = re.findall(r"https://i\.pinimg\.com/originals/[^\s\"\'<>]+\.(?:jpg|png)", page)
-        if cands:
-            image = max(set(cands), key=cands.count)
-    if not image or "rsrc.php" in image or "static.cdninstagram.com" in image:
+        pin = pinterest_pin(url)
+        if pin and pin["image"]:
+            image = pin["image"]
+            if not title:
+                title = pin["title"]
+        else:
+            cands = [c for c in re.findall(
+                r"https://i\.pinimg\.com/originals/[^\s\"\'<>]+\.(?:jpg|png)", page)
+                if GENERIC_PIN_IMG not in c]
+            if cands:
+                image = max(set(cands), key=cands.count)
+    if (not image or "rsrc.php" in image
+            or "static.cdninstagram.com" in image
+            or GENERIC_PIN_IMG in image):
         return None
-    title = og("title")
     if "log in" in title.lower():
         title = "Photo"
     return {"title": title or "Photo", "image": image,
@@ -232,7 +400,7 @@ def base_opts(tmp: str) -> dict:
         "max_filesize": MAX_FILE_MB * 1024 * 1024,
         "outtmpl": os.path.join(tmp, "media.%(ext)s"),
         # login/cookie kabhi nahi — sirf public content
-        "extractor_args": {"youtube": {"player_client": ["android_vr", "ios", "tv", "web"]}},
+        "extractor_args": {"youtube": {"player_client": ["android", "android_vr", "ios", "tv", "web"]}},
         "cookiefile": None,
         "username": None,
         "password": None,
@@ -445,6 +613,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(429, {"ok": False, "error": "Too many requests. Please wait a minute and try again."})
             return
         data = self.read_json()
+        path = self.path.rstrip("/")
+        if path in ("/api/instagram/profile", "/api/profile"):
+            username = str(data.get("username", "")).strip().lstrip("@")
+            m = re.search(r"instagram\.com/(?:stories/)?([A-Za-z0-9._]+)",
+                          str(data.get("url", "")))
+            if not username and m:
+                username = m.group(1)
+            if not re.match(r"^[A-Za-z0-9._]{1,30}$", username):
+                self.send_json(400, {"ok": False, "error":
+                                     "Enter a valid public Instagram username."})
+                return
+            try:
+                self.send_json(200, instagram_profile(username))
+            except Exception:
+                self.send_json(422, {"ok": False, "error":
+                    "This profile was not found, or it is private. Only "
+                    "public profiles work here."})
+            return
+        if path == "/api/fetch":
+            self.handle_fetch(str(data.get("url", "")),
+                              str(data.get("filename", "")))
+            return
         url, err = self.validate(data.get("url", ""))
         if err:
             self.send_json(err[0], {"ok": False, "error": err[1]})
@@ -468,7 +658,103 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_json(404, {"ok": False, "error": "Not found"})
 
+
+    def send_bytes(self, data, ctype, filename):
+        self.send_response(200)
+        self.cors()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition",
+                         f'attachment; filename="{filename}"')
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_fetch(self, raw_url, filename):
+        """CDN file ko server se attachment bana kar do — browser naye
+        page par nahi jayega, download seedha lagega. Sirf jaane-pehchane
+        CDN host (SSRF rok), size seema ke andar."""
+        url = clean_url(raw_url)
+        if not url or not cdn_allowed(url):
+            self.send_json(400, {"ok": False, "error":
+                                 "This file link is not supported."})
+            return
+        if blocked(url):
+            self.send_json(451, {"ok": False, "error":
+                                 "This link has been removed after a complaint."})
+            return
+        name = re.sub(r"[^A-Za-z0-9._\- ]+", "", filename)[:80].strip()
+        if not name:
+            ext = os.path.splitext(urlparse(url).path)[1].lower()
+            name = "nick-converter" + (ext if ext in
+                    (".mp4", ".mp3", ".jpg", ".jpeg", ".png", ".webp",
+                     ".m4a", ".gif") else ".mp4")
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                              "AppleWebKit/537.36 Chrome/120 Safari/537.36"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                ctype = r.headers.get("Content-Type") or "application/octet-stream"
+                length = int(r.headers.get("Content-Length") or 0)
+                if length > MAX_FILE_MB * 1024 * 1024:
+                    self.send_json(413, {"ok": False, "error":
+                        f"File is bigger than {MAX_FILE_MB} MB, so it "
+                        "cannot be downloaded here."})
+                    return
+                data = r.read(MAX_FILE_MB * 1024 * 1024 + 1)
+            if len(data) > MAX_FILE_MB * 1024 * 1024:
+                self.send_json(413, {"ok": False, "error":
+                    f"File is bigger than {MAX_FILE_MB} MB, so it cannot "
+                    "be downloaded here."})
+                return
+            if "text/html" in ctype:
+                self.send_json(422, {"ok": False, "error":
+                    "The platform did not give this file right now. "
+                    "Try again in a little while."})
+                return
+            self.send_bytes(data, ctype.split(";")[0], name)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            try:
+                self.send_json(422, {"ok": False, "error":
+                    "The platform did not give this file right now. "
+                    "Try again in a little while."})
+            except Exception:
+                pass
+
     def handle_info(self, url):
+        if "pinterest." in url or "pin.it" in url:
+            pin = pinterest_pin(url)
+            if pin and (pin["video_url"] or pin["image"]):
+                if pin["video_url"]:
+                    self.send_json(200, {
+                        "ok": True, "title": pin["title"],
+                        "uploader": pin["uploader"], "duration": None,
+                        "thumbnail": pin["image"], "platform": "pinterest",
+                        "description": pin["description"][:2000],
+                        "caption": pin["description"][:2000],
+                        "items": [{"type": "video",
+                                   "direct_url": pin["video_url"],
+                                   "ext": "mp4",
+                                   "filename": "nick-converter.mp4"}],
+                        "is_carousel": False, "too_long": False,
+                        "video_qualities": pin["video_qualities"] or [720],
+                        "audio_qualities": [128, 192],
+                        "audio_source_kbps": None})
+                else:
+                    self.send_json(200, {
+                        "ok": True, "title": pin["title"],
+                        "uploader": pin["uploader"], "duration": None,
+                        "thumbnail": pin["image"], "platform": "pinterest",
+                        "description": pin["description"][:2000],
+                        "caption": pin["description"][:2000],
+                        "items": [{"type": "photo",
+                                   "direct_url": pin["image"],
+                                   "ext": "jpg",
+                                   "filename": "nick-converter-photo.jpg"}],
+                        "is_carousel": False, "too_long": False,
+                        "photo_only": True})
+                return
         tmp = tempfile.mkdtemp(prefix="nc-")
         try:
             with yt_dlp.YoutubeDL({**base_opts(tmp), "skip_download": True}) as ydl:
@@ -519,6 +805,52 @@ class Handler(BaseHTTPRequestHandler):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def handle_download(self, url, mode, quality):
+        # Pinterest: asal pin video/photo seedha attachment — HLS/og ke
+        # chakkar me file atki rehti thi aur show bhi nahi hoti thi.
+        if "pinterest." in url or "pin.it" in url:
+            pin = pinterest_pin(url)
+            if pin and (pin["video_url"] or pin["image"]):
+                tmp = tempfile.mkdtemp(prefix="nc-")
+                try:
+                    src = pin["video_url"] or pin["image"]
+                    req = urllib.request.Request(src, headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                      "AppleWebKit/537.36 Chrome/120 Safari/537.36"})
+                    with urllib.request.urlopen(req, timeout=90) as r:
+                        data = r.read(MAX_FILE_MB * 1024 * 1024 + 1)
+                    if len(data) > MAX_FILE_MB * 1024 * 1024:
+                        self.send_json(413, {"ok": False, "error":
+                            f"File is bigger than {MAX_FILE_MB} MB, so it "
+                            "cannot be downloaded here."})
+                        return
+                    title = re.sub(r"[^A-Za-z0-9\- ]+", "",
+                                   pin["title"])[:60].strip() or "nick-converter"
+                    if mode == "audio" and pin["video_url"]:
+                        raw = os.path.join(tmp, "pin.mp4")
+                        out = os.path.join(tmp, "pin.mp3")
+                        with open(raw, "wb") as f:
+                            f.write(data)
+                        subprocess.run(
+                            ["ffmpeg", "-y", "-v", "error", "-i", raw,
+                             "-vn", "-codec:a", "libmp3lame", "-b:a",
+                             (quality if quality in ("128", "192")
+                              else "192") + "k", out],
+                            check=True, timeout=300)
+                        with open(out, "rb") as f:
+                            data = f.read()
+                        self.send_bytes(data, "audio/mpeg", title + ".mp3")
+                    elif pin["video_url"]:
+                        self.send_bytes(data, "video/mp4", title + ".mp4")
+                    else:
+                        self.send_bytes(data, "image/jpeg",
+                                        "nick-converter-photo.jpg")
+                    return
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except Exception:
+                    pass  # neeche yt-dlp raasta try hoga
+                finally:
+                    shutil.rmtree(tmp, ignore_errors=True)
         tmp = tempfile.mkdtemp(prefix="nc-")
         try:
             opts = base_opts(tmp)
@@ -572,6 +904,18 @@ class Handler(BaseHTTPRequestHandler):
             ctype = {".mp4": "video/mp4", ".mp3": "audio/mpeg", ".jpg": "image/jpeg",
                      ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
                      ".m4a": "audio/mp4", ".webm": "video/webm"}.get(ext, "application/octet-stream")
+            if mode == "video":
+                try:
+                    probe = subprocess.run(
+                        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+                         "-show_entries", "stream=width,height",
+                         "-of", "csv=p=0", path],
+                        capture_output=True, text=True,
+                        timeout=30).stdout.strip()
+                    pw, ph = probe.split(",")[:2]
+                    info["width"], info["height"] = int(pw), int(ph)
+                except Exception:
+                    pass
             self.send_response(200)
             self.cors()
             self.send_header("Content-Type", ctype)
@@ -588,6 +932,49 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
+            # YouTube: kuch client ke format par googlevideo 403 deta hai;
+            # android client ka progressive format (itag 18, 360p) asal
+            # download hota hai — wahi dobara try karo.
+            if "youtube.com" in url or "youtu.be" in url:
+                tmp2 = tempfile.mkdtemp(prefix="nc-")
+                try:
+                    opts = base_opts(tmp2)
+                    opts["extractor_args"] = {
+                        "youtube": {"player_client": ["android"]}}
+                    opts["format"] = "18/b[height<=360]/b"
+                    opts["merge_output_format"] = "mp4"
+                    if mode == "audio":
+                        opts["postprocessors"] = [{
+                            "key": "FFmpegExtractAudio",
+                            "preferredcodec": "mp3",
+                            "preferredquality": quality
+                            if quality in ("128", "192") else "192"}]
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                    files = [os.path.join(tmp2, f) for f in os.listdir(tmp2)
+                             if os.path.isfile(os.path.join(tmp2, f))]
+                    if files:
+                        path = max(files, key=os.path.getsize)
+                        if mode == "video":
+                            path = ensure_h264(path, tmp2)
+                        ext = os.path.splitext(path)[1].lower() or ".mp4"
+                        title = re.sub(r"[^A-Za-z0-9\- ]+", "",
+                                       (info.get("title")
+                                        or "nick-converter"))[:60].strip() \
+                            or "nick-converter"
+                        with open(path, "rb") as f:
+                            data = f.read()
+                        self.send_bytes(
+                            data,
+                            "audio/mpeg" if ext == ".mp3" else "video/mp4",
+                            title + ext)
+                        return
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except Exception:
+                    pass
+                finally:
+                    shutil.rmtree(tmp2, ignore_errors=True)
             # Photo post fallback: video nahi hai to public og:image photo do
             try:
                 fb = og_fallback(url) if mode == "video" else None
