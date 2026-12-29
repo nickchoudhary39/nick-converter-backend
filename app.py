@@ -8,7 +8,8 @@ Engine: yt-dlp (open source) + ffmpeg (audio MP3 / merge ke liye).
 Endpoints:
   GET  /health                 -> {"ok": true, ...}
   POST /api/info   {"url":..}  -> title, thumbnail, duration, platform
-  POST /api/download {"url":.., "mode":"video"|"audio", "quality":"best"|"720"|"480"|"360"}
+  POST /api/download {"url":.., "mode":"video"|"audio",
+                      "quality":"360"|"480"|"720" (video) / "128"|"192" (audio MP3 kbps)}
                                -> file (mp4 / mp3) seedha download
 
 Suraksha:
@@ -237,6 +238,37 @@ def base_opts(tmp: str) -> dict:
     }
 
 
+
+def qualities(info, url=""):
+    """Asal formats se quality list — jo mile wahi dikhao, jhoota nahi.
+    Video bucket chhoti side se: <=400->360, <=540->480, <=800->720.
+    Facebook sd/hd ke dimension nahi aate: sd=360, hd=720."""
+    fmts = info.get("formats") or []
+    vq = set()
+    for f in fmts:
+        fid = str(f.get("format_id") or "").lower()
+        if fid == "sd":
+            vq.add(360); continue
+        if fid == "hd":
+            vq.add(720); continue
+        if f.get("vcodec") in (None, "none") and not f.get("width"):
+            continue
+        w, h = f.get("width"), f.get("height")
+        if not w or not h:
+            continue
+        short = min(w, h)
+        if short <= 400: vq.add(360)
+        elif short <= 540: vq.add(480)
+        elif short <= 800: vq.add(720)
+    if not vq and (info.get("width") or info.get("height")):
+        short = min(info.get("width") or 9999, info.get("height") or 9999)
+        vq.add(360 if short <= 400 else 480 if short <= 540 else 720)
+    abr = max([f.get("abr") or 0 for f in fmts] + [info.get("abr") or 0])
+    return {"video_qualities": sorted(vq),
+            "audio_qualities": [128, 192],
+            "audio_source_kbps": round(abr) or None}
+
+
 def format_for(mode: str, quality: str, url: str = "") -> str:
     if mode == "audio":
         return "ba/b"
@@ -246,9 +278,13 @@ def format_for(mode: str, quality: str, url: str = "") -> str:
     if "facebook.com" in url or "fb.watch" in url:
         # Facebook ka asal H.264+AAC file "sd"/"hd" naam se aata hai;
         # bina cap wala bv*+ba 1080 VP9 utha leta tha (glitch + 22 MB).
-        return ("sd/hd/b[height<=720][acodec!=none][vcodec^=avc1]"
-                "/bv*[height<=720][vcodec^=avc1]+ba[acodec^=mp4a]"
-                "/b[acodec!=none]")
+        if q == "720":
+            return ("hd/sd/b[height<=720][acodec!=none][vcodec^=avc1]"
+                    "/bv*[height<=720][vcodec^=avc1]+ba[acodec^=mp4a]"
+                    "/b[acodec!=none]")
+        return ("sd/b[height<=480][acodec!=none][vcodec^=avc1]"
+                "/bv*[height<=480][vcodec^=avc1]+ba[acodec^=mp4a]"
+                "/hd/b[acodec!=none]")
     # Cap chhoti side par: portrait 720x1280 ki height 1280 hai,
     # height<=720 use reject karke 360x640 de deta tha.
     return (f"bv*[width<={q}][height<={int(q)*16//9}][vcodec^=avc1]+ba[acodec^=mp4a]"
@@ -256,6 +292,45 @@ def format_for(mode: str, quality: str, url: str = "") -> str:
             f"/b[width<={q}][acodec!=none][vcodec^=avc1]"
             f"/b[height<={q}][acodec!=none][vcodec^=avc1]"
             f"/bv*[width<={q}]+ba/bv*[height<={q}]+ba/b")
+
+
+
+def pick_video_format(info, quality, url=""):
+    """Quality = chhoti side ki cap (360/480/720). Asal format chuno:
+    cap ke andar sabse bada, na mile to sabse chhota upar wala.
+    Facebook sd=360, hd=720 (dimension nahi aata)."""
+    q = int(quality) if quality in ("360", "480", "720") else 720
+    fmts = [f for f in (info.get("formats") or []) if f.get("format_id")]
+    named = {str(f["format_id"]).lower(): f for f in fmts}
+    if "facebook.com" in url or "fb.watch" in url:
+        pick = named.get("hd") if q == 720 else named.get("sd")
+        if pick:
+            return str(pick["format_id"])
+    cands = [f for f in fmts if f.get("width") and f.get("height")
+             and f.get("vcodec") not in (None, "none")]
+    if not cands:
+        return None
+    def short(f): return min(f["width"], f["height"])
+    under = [f for f in cands if short(f) <= q]
+    has_under = bool(under)  # sort ke dauran list khaali dikhti hai
+    pool = list(under or cands)
+    # H.264 pehle (VP9 MP4 glitch), phir cap ke sabse kareeb bada
+    def rank(f):
+        side = short(f) if has_under else -short(f)
+        vc = str(f.get("vcodec") or "")
+        return (vc.startswith("avc") or vc.startswith("h264"), side,
+                f.get("tbr") or 0)
+    pool.sort(key=rank, reverse=True)
+    vid = pool[0]
+    if vid.get("acodec") not in (None, "none"):
+        return str(vid["format_id"])
+    auds = [f for f in fmts if f.get("vcodec") in (None, "none")
+            and (f.get("acodec") not in (None, "none") or f.get("abr"))]
+    if auds:
+        aud = max(auds, key=lambda f: ((f.get("acodec") or "").startswith("mp4a"),
+                                       f.get("abr") or 0))
+        return f"{vid['format_id']}+{aud['format_id']}"
+    return str(vid["format_id"])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -271,6 +346,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Expose-Headers",
+                         "Content-Disposition, X-NC-Width, X-NC-Height, X-NC-Audio-Kbps")
         self.send_header("Vary", "Origin")
 
     def send_json(self, code, obj):
@@ -373,6 +450,7 @@ class Handler(BaseHTTPRequestHandler):
                 "items": items,
                 "is_carousel": len(items) > 1,
                 "too_long": bool(dur and dur > MAX_DURATION_SEC),
+                **qualities(info, url),
             })
         except Exception as e:
             fb = None
@@ -406,11 +484,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             opts = base_opts(tmp)
             opts["format"] = format_for(mode, quality, url)
+            opts["skip_download"] = True
             if mode == "audio":
                 opts["postprocessors"] = [{
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
-                    "preferredquality": "192",
+                    "preferredquality": quality if quality in ("128", "192") else "192",
                 }]
             else:
                 opts["merge_output_format"] = "mp4"
@@ -422,7 +501,21 @@ class Handler(BaseHTTPRequestHandler):
                 if dur and dur > MAX_DURATION_SEC:
                     self.send_json(413, {"ok": False, "error": f"This video is longer than {MAX_DURATION_SEC // 60} minutes, so it cannot be downloaded here."})
                     return
-                ydl.process_info(info)
+                picked = pick_video_format(info, quality, url) if mode == "video" else None
+                if picked:
+                    # Chune hue format se dobara extract+download: process_info
+                    # purana format hi utha leta tha (X 720 par 360 aa raha tha).
+                    by_id = {str(f.get("format_id")): f
+                             for f in info.get("formats") or []}
+                    first = by_id.get(picked.split("+")[0]) or {}
+                    opts2 = dict(opts, format=picked, skip_download=False)
+                    with yt_dlp.YoutubeDL(opts2) as ydl2:
+                        info = ydl2.extract_info(url, download=True)
+                    if first.get("width"): info["width"] = first["width"]
+                    if first.get("height"): info["height"] = first["height"]
+                else:
+                    ydl.params["skip_download"] = False
+                    ydl.process_info(info)
             files = [os.path.join(tmp, f) for f in os.listdir(tmp)
                      if os.path.isfile(os.path.join(tmp, f))]
             if not files:
@@ -434,7 +527,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(413, {"ok": False, "error": f"File is bigger than {MAX_FILE_MB} MB, so it cannot be downloaded here."})
                 return
             ext = os.path.splitext(path)[1].lower() or (".mp3" if mode == "audio" else ".mp4")
-            title = re.sub(r"[^\w\- ]+", "", (info.get("title") or "nick-converter"))[:60].strip() or "nick-converter"
+            title = re.sub(r"[^A-Za-z0-9\- ]+", "", (info.get("title") or "nick-converter"))[:60].strip() or "nick-converter"
             ctype = {".mp4": "video/mp4", ".mp3": "audio/mpeg", ".jpg": "image/jpeg",
                      ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
                      ".m4a": "audio/mp4", ".webm": "video/webm"}.get(ext, "application/octet-stream")
@@ -443,6 +536,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(size))
             self.send_header("Content-Disposition", f'attachment; filename="{title}{ext}"')
+            if info.get("width"): self.send_header("X-NC-Width", str(info["width"]))
+            if info.get("height"): self.send_header("X-NC-Height", str(info["height"]))
+            if mode == "audio":
+                self.send_header("X-NC-Audio-Kbps",
+                                 quality if quality in ("128", "192") else "192")
             self.end_headers()
             with open(path, "rb") as f:
                 shutil.copyfileobj(f, self.wfile, length=1024 * 256)
